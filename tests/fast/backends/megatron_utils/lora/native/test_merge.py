@@ -247,3 +247,20 @@ def test_an_untrained_adapter_exports_the_base_bytes():
     for name, base in module.named_parameters():
         if "lora" not in name:
             assert torch.equal(merged[name].view(torch.int32), base.view(torch.int32)), name
+
+
+def test_merge_reads_host_weight_copies_by_name():
+    """A colocated weight sync reads the offload backup, not the live weights, so merging matches them by name."""
+    module = nn.Module()
+    module.mlp = nn.Module()
+    module.mlp.linear_fc1, module.mlp.linear_fc2 = _Linear(10, HIDDEN), _Linear(HIDDEN, 5)
+    SplitGateUpMLPSpec().attach(module.mlp, None, named(_context(), "model.layers.0.mlp."))
+    _randomize_adapters(module)
+    live = {name: parameter for name, parameter in module.named_parameters() if "lora" not in name}
+    copies = {name: parameter.detach().clone() for name, parameter in live.items()}
+
+    merged = merge_lora_into_weights([module], copies, {id(parameter): name for name, parameter in live.items()})
+
+    expected = _merged(module)
+    for name in live:
+        torch.testing.assert_close(merged[name], expected[name])

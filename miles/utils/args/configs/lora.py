@@ -99,6 +99,17 @@ class LoraConfig(BaseConfig):
             )
         ),
     ] = False
+    lora_merge_for_rollout: A[
+        bool,
+        Arg(
+            help=(
+                "Native LoRA (--megatron-to-hf-mode raw): every weight sync sends the base merged with "
+                "the adapter, W + (alpha/rank) * B @ A, as ordinary weights, so the rollout engines "
+                "serve the trained policy without SGLang LoRA support and requests carry no lora_path "
+                "(e.g. Muse Spark, or clients that call the engines directly)."
+            )
+        ),
+    ] = False
     experts_shared_outer_loras: A[
         bool,
         Arg(

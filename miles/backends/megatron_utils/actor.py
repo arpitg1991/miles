@@ -13,6 +13,7 @@ from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadCon
 from miles.backends.megatron_utils.hf_export import save_hf_model
 from miles.backends.megatron_utils.lora.bridge_adapter_slots import BridgeAdapterSlots
 from miles.backends.megatron_utils.lora.checkpoint import build_adapter_slots
+from miles.backends.megatron_utils.lora.native.merge import MergedWeights, merge_lora_into_weights
 from miles.backends.megatron_utils.lora.native.checkpoint import NativeAdapterSlots
 from miles.backends.megatron_utils.lora.utils import is_lora_enabled, lora_rollout_enabled
 from miles.backends.megatron_utils.megatron_config import has_megatron_checkpoint
@@ -62,7 +63,14 @@ from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.logging_utils import rebind_env_reporting
 from miles.utils.lora.hf_lora_targets import get_hf_lora_targets
-from miles.utils.lora.utils import build_lora_config, exports_hf_snapshots, is_multi_lora_enabled, reads_adapter_slots
+from miles.utils.lora.utils import (
+    build_lora_config,
+    exports_hf_snapshots,
+    is_multi_lora_enabled,
+    lora_merge_for_rollout,
+    lora_sync_reads_adapter,
+    reads_adapter_slots,
+)
 from miles.utils.memory_utils import clear_memory, print_memory
 from miles.utils.misc import partition
 from miles.utils.object_store import StoreObjectRef, ValueSpec
@@ -329,7 +337,9 @@ class MegatronTrainRayActor(TrainRayActor):
             self.weight_updater = WeightUpdater(
                 args,
                 self.model,
-                weights_getter=self._get_actor_weights,
+                weights_getter=(
+                    self._get_merged_actor_weights if lora_merge_for_rollout(args) else self._get_actor_weights
+                ),
                 model_name=model_name,
                 quantization_config=quantization_config,
                 iterator_factory=get_hf_weight_iterator,
@@ -519,7 +529,7 @@ class MegatronTrainRayActor(TrainRayActor):
             # Params stay resident for update_weights, which pauses them afterwards.
             torch_memory_saver.pause(tag="grad_buffer")
             torch_memory_saver.pause(tag="default")
-        elif lora_rollout_enabled(self.args):
+        elif lora_sync_reads_adapter(self.args):
             # adapter params keep their host backup in "default"; the grad buffers have none
             if not self._grad_buffer_paused:
                 torch_memory_saver.pause(tag="grad_buffer")
@@ -539,7 +549,7 @@ class MegatronTrainRayActor(TrainRayActor):
     def offload_grad_buffer(self) -> None:
         """Free the LoRA grad buffers ahead of sleep(), so the engine can resume its weights first."""
         assert self.args.offload_train
-        assert lora_rollout_enabled(self.args), "only LoRA keeps its grad buffers in a no-backup region"
+        assert lora_sync_reads_adapter(self.args), "only LoRA keeps its grad buffers in a no-backup region"
         if self._asleep or self._grad_buffer_paused:
             return
         print_memory("before offload grad buffer")
@@ -557,7 +567,7 @@ class MegatronTrainRayActor(TrainRayActor):
             return
         print_memory("before wake_up model")
 
-        if lora_rollout_enabled(self.args):
+        if lora_sync_reads_adapter(self.args):
             torch_memory_saver.resume(tag="default")
             torch_memory_saver.resume(tag="grad_buffer")
             self._grad_buffer_paused = False
@@ -1033,6 +1043,11 @@ class MegatronTrainRayActor(TrainRayActor):
                 if include_model_companion or not ModelCompanionInstallationUtils.is_companion_parameter(name)
             }
         return dict(self._named_actor_weights(include_model_companion=include_model_companion))
+
+    def _get_merged_actor_weights(self) -> MergedWeights:
+        """The actor weights with the LoRA adapter merged in, which --lora-merge-for-rollout engines serve."""
+        live_names = {id(param): name for name, param in self._named_actor_weights()}
+        return merge_lora_into_weights(self.model, self._get_actor_weights(), live_names)
 
     def _get_actor_weight_version(self) -> int:
         return ModelCompanionWeightVersionUtils.from_params(

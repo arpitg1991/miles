@@ -1,5 +1,6 @@
 """Ergo's packed wqkv adapter: TP-sharded B in MCore's per-group layout <-> the HF [q | k | v] packed lora_B; its
-routed-expert adapters: EP-sharded per-expert A and B <-> the stacked tensors SGLang loads."""
+routed-expert adapters: EP-sharded per-expert A and B <-> the stacked tensors SGLang loads; and both merged into their
+host weights, as --lora-merge-for-rollout syncs them."""
 
 from types import SimpleNamespace
 
@@ -8,6 +9,7 @@ import torch
 
 from miles.backends.megatron_utils.lora.native import registry
 from miles.backends.megatron_utils.lora.native.config import LoRAConfig
+from miles.backends.megatron_utils.lora.native.merge import merge_lora_into_weights
 from miles.backends.megatron_utils.lora.native.modules import moe
 from miles.backends.megatron_utils.lora.native.modules.moe import LoRAPerExpertLinear
 from miles.backends.megatron_utils.lora.native.registry import MODEL_SPECS
@@ -182,3 +184,75 @@ def test_routed_expert_adapter_round_trips_and_applies_each_experts_factors(ep_s
             ]
         )
         torch.testing.assert_close(delta, expected)
+
+
+QKV_NAME = "decoder.layers.0.self_attention.linear_qkv.weight"
+
+
+def _hosted(adapter, host: torch.nn.Module) -> torch.nn.Module:
+    """A model chunk holding ``host`` and its adapter, as ``iter_adapters`` walks one."""
+    adapter.bind_host(host)
+    chunk = torch.nn.Module()
+    chunk.host, chunk.adapter = host, adapter
+    return chunk
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4])
+def test_packed_qkv_merge_is_the_hf_weight_plus_the_hf_adapter(tp_size):
+    """--lora-merge-for-rollout merges in each TP rank's per-KV-group host layout; the converter's TP-gathered
+    checkpoint-layout weight must equal W + scale * B @ A in the [q | k | v] layout SGLang loads."""
+    torch.manual_seed(0)
+    rows = (NUM_HEADS + 2 * NUM_GROUPS) * HEAD_DIM
+    full = {
+        f"{PREFIX}wqkv.lora_A.weight": torch.randn(RANK, HIDDEN),
+        f"{PREFIX}wqkv.lora_B.weight": torch.randn(rows, RANK),
+    }
+    hf_weight = torch.randn(rows, HIDDEN)
+    shapes = weight_mapping.ErgoShapes(NUM_HEADS, NUM_GROUPS, HEAD_DIM, HIDDEN)
+    host_shards = weight_mapping.to_megatron(QKV_NAME, hf_weight, shapes).chunk(tp_size)
+
+    merged_shards = []
+    for rank in range(tp_size):
+        adapter = _adapter(tp_size, rank)
+        for parameter, tensor in adapter.load_plan(full.__getitem__):
+            parameter.data.copy_(tensor)
+        host = torch.nn.Linear(HIDDEN, rows // tp_size, bias=False)
+        host.weight.data.copy_(host_shards[rank])
+        merged = merge_lora_into_weights([_hosted(adapter, host)], {QKV_NAME: host.weight})
+        merged_shards.append(merged[QKV_NAME])
+
+    scale = _adapter(1, 0).context.lora.scale
+    expected = hf_weight + scale * full[f"{PREFIX}wqkv.lora_B.weight"] @ full[f"{PREFIX}wqkv.lora_A.weight"]
+    torch.testing.assert_close(weight_mapping.to_hf(QKV_NAME, torch.cat(merged_shards), shapes), expected)
+
+
+@pytest.mark.parametrize("ep_size", [1, 2])
+def test_routed_expert_merge_adds_each_experts_own_factors(ep_size, monkeypatch):
+    """Each EP rank merges its local experts' A and B into the grouped host's weight<i>, the expert of that index on
+    the rank, so every routed expert serves W_e + scale * B_e @ A_e."""
+    torch.manual_seed(0)
+    full = {
+        f"{EXPERT_PREFIX}up_proj.lora_A.weight": torch.randn(NUM_EXPERTS, RANK, IN_FEATURES),
+        f"{EXPERT_PREFIX}up_proj.lora_B.weight": torch.randn(NUM_EXPERTS, OUT_FEATURES, RANK),
+    }
+    base = torch.randn(NUM_EXPERTS, OUT_FEATURES, IN_FEATURES)
+    num_local = NUM_EXPERTS // ep_size
+    for ep_rank in range(ep_size):
+        monkeypatch.setattr(moe, "_ep_rank", lambda ep_rank=ep_rank: ep_rank)
+        adapter = _expert_adapter(ep_size)
+        for parameter, tensor in adapter.load_plan(full.__getitem__):
+            parameter.data.copy_(tensor)
+        host = torch.nn.Module()
+        for index in range(num_local):
+            host.register_parameter(f"weight{index}", torch.nn.Parameter(base[ep_rank * num_local + index].clone()))
+        weights = {f"weight{index}": getattr(host, f"weight{index}") for index in range(num_local)}
+        merged = merge_lora_into_weights([_hosted(adapter, host)], weights)
+
+        scale = adapter.context.lora.scale
+        for index in range(num_local):
+            expert = ep_rank * num_local + index
+            expected = base[expert] + scale * (
+                full[f"{EXPERT_PREFIX}up_proj.lora_B.weight"][expert]
+                @ full[f"{EXPERT_PREFIX}up_proj.lora_A.weight"][expert]
+            )
+            torch.testing.assert_close(merged[f"weight{index}"], expected)

@@ -148,6 +148,7 @@ Ordinary LoRA also accepts specific HF targets mixed with group names, such as
 | `--lora-adapter-convert-save` | none | Single LoRA (Bridge, native or torchtitan) only: commit `--lora-adapter-path`, as loaded, to this path as an adapter dir. With `--num-rollout 0` it converts a source rollout-only cannot serve (older per-rank shards, official Tinker-named weights, torchtitan DCP step dirs). |
 | `--lora-base-cpu-backup` | off | Colocated mode only: keep a CPU mirror of the frozen SGLang base and avoid re-sending base weights. This trades host RAM for faster and more reliable pause/resume. |
 | `--lora-train-only` | off | Train the adapter while keeping ordinary rollout engines on the frozen base policy. |
+| `--lora-merge-for-rollout` | off | Native LoRA (`--megatron-to-hf-mode raw`) only: every weight sync sends the base merged with the adapter, `W + (alpha/rank) * B @ A`, as ordinary weights. The engines run without SGLang LoRA and no request carries `lora_path`, so a model whose SGLang layers have no LoRA, or a client that calls the engines directly instead of through the session server, still samples the trained policy. Each sync is a full-weight sync; check it with `--check-weight-update-equal`. Not with `--lora-train-only`, `--lora-base-cpu-backup`, `--check-lora-weight-equal` or multi-LoRA. |
 | `--experts-shared-outer-loras` | off | Use shared outer factors for grouped MoE experts. This layout is not checkpoint-compatible with per-expert LoRA. |
 | `--check-lora-weight-equal` | off | Verify each synchronized adapter tensor with SHA-256. |
 | `--update-weights-interval` | `1` | Publish new weights every N rollout/train iterations. This is not LoRA-specific, but it controls when the live adapter is synchronized. |
@@ -404,6 +405,9 @@ trainer could update LoRA while the agent continues collecting trajectories
 from the frozen base policy. The current session integration selects the fixed
 single-adapter name; it is not multi-LoRA slot routing, and it should not be
 combined with `--lora-train-only`.
+Under `--lora-merge-for-rollout` the engines serve the merged weights, so the
+session server, and any client that calls the engines directly, sends no
+`lora_path`.
 
 [Draft PR #2280](https://github.com/radixark/miles/pull/2280) adds the first
 LoRA-specific agentic recipe: GLM-5.2 744B-A40B with synchronous GRPO on

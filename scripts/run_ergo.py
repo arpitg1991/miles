@@ -10,6 +10,8 @@ Args:
     --hf-checkpoint: the bf16 export, default {model_dir}/{model_name}
     --train-mode: full, or lora (attention wqkv/wo and the shared expert); --lora-train-only keeps serving the base
     --lora-routed-experts: also adapt the routed experts (per-expert A and B)
+    --lora-merge-for-rollout: sync the base merged with the adapter, so the engines serve the trained policy with
+        no SGLang LoRA and requests carry no lora_path
     --rollout-bf16 / --no-rollout-fp32-lm-head: serve the experts unquantized / the lm head in bf16
     --mode: debug_minimal trains with SGD on a few short samples
     --tp-size-override / --ep-size-override / --pipeline-parallel-size / --context-parallel-size: the trainer layout;
@@ -23,6 +25,8 @@ python scripts/run_ergo.py train --model-name Ergo-4layer --mode debug_minimal
 python scripts/run_ergo.py train --model-name Ergo-4layer --mode debug_minimal --train-mode lora
 MILES_SCRIPT_EXTERNAL_RAY=1 python scripts/run_ergo.py train --model-name Ergo --recipe dapo-math-lora \
     --hardware GB300 --num-nodes 4 --hf-checkpoint /path/to/ergo
+python scripts/run_ergo.py train --model-name Ergo-4layer-64experts --train-mode lora --lora-routed-experts \
+    --lora-merge-for-rollout
 """
 
 from dataclasses import dataclass
@@ -145,6 +149,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     # train the adapter but keep serving the frozen base, the unserved leg of a served/unserved A/B
     lora_train_only: bool = False
     lora_routed_experts: bool = False
+    # sync W + (alpha/rank) * B @ A as ordinary weights: the engines run without LoRA, so a client that calls them
+    # directly (no session server) and the exported HF snapshots serve the trained policy
+    lora_merge_for_rollout: bool = False
 
     # None: on for the full-parameter toy, whose base sync every rollout can afford to verify
     check_weight_update_equal: bool | None = None
@@ -179,13 +186,16 @@ class ScriptArgs(U.ExecuteTrainConfig):
         if self.lr is None:
             self.lr = 1e-5 if self.is_lora else 1e-6
         if self.check_weight_update_equal is None:
-            self.check_weight_update_equal = self.is_4layer and not self.is_lora
+            # a merged sync is a full-weight sync, which the toy can afford to verify as the full-parameter one
+            self.check_weight_update_equal = self.is_4layer and (not self.is_lora or self.lora_merge_for_rollout)
         if self.check_lora_weight_equal is None:
-            self.check_lora_weight_equal = self.is_lora and not self.lora_train_only
+            self.check_lora_weight_equal = self.serves_adapter
         if self.lora_train_only and not self.is_lora:
             raise ValueError("--lora-train-only needs --train-mode lora")
         if self.lora_routed_experts and not self.is_lora:
             raise ValueError("--lora-routed-experts needs --train-mode lora")
+        if self.lora_merge_for_rollout and (not self.is_lora or self.lora_train_only):
+            raise ValueError("--lora-merge-for-rollout needs --train-mode lora without --lora-train-only")
 
         num_experts = _NUM_EXPERTS[self.model_name]
         if self.num_gpus % self.rollout_tp_size != 0 or num_experts % self.rollout_tp_size != 0:
@@ -219,6 +229,11 @@ class ScriptArgs(U.ExecuteTrainConfig):
     @property
     def is_lora(self) -> bool:
         return self.train_mode == "lora"
+
+    @property
+    def serves_adapter(self) -> bool:
+        """The engines serve the adapter through SGLang's LoRA layers, rather than the frozen base or the merge."""
+        return self.is_lora and not self.lora_train_only and not self.lora_merge_for_rollout
 
     @property
     def resident_trainer(self) -> bool:
@@ -457,10 +472,14 @@ def _train(args: ScriptArgs) -> None:
             f"--lora-alpha {args.lora_alpha} "
             f"--target-modules {'all-linear' if args.lora_routed_experts else _ATTENTION_AND_SHARED_EXPERT_TARGETS} "
             "--no-gradient-accumulation-fusion "
-            # host mirror of the rollout base, so releasing it does not re-ship the frozen base every step
-            "--lora-base-cpu-backup "
-            "--sglang-lora-backend csgmv "
         )
+        if args.lora_merge_for_rollout:
+            # every sync rewrites every engine weight, so the engines keep no host mirror of a frozen base, and they
+            # run without SGLang LoRA
+            lora_args += "--lora-merge-for-rollout "
+        else:
+            # host mirror of the rollout base, so releasing it does not re-ship the frozen base every step
+            lora_args += "--lora-base-cpu-backup --sglang-lora-backend csgmv "
         if args.lora_train_only:
             lora_args += "--lora-train-only "
         if args.check_lora_weight_equal:

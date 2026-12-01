@@ -49,6 +49,10 @@ def validate_lora_args(args):
     assert (
         args.lora_adapter_convert_save is None or args.lora_adapter_path is not None
     ), "--lora-adapter-convert-save converts --lora-adapter-path"
+    # without LoRA there is no adapter to merge, and the flag would silently do nothing
+    assert not args.lora_merge_for_rollout or is_lora_enabled(
+        args
+    ), "--lora-merge-for-rollout needs LoRA (--lora-rank)"
     if not is_lora_enabled(args):
         return
     # trainers resolve relative paths from their own cwd; rollout-only keeps the string so a hub id reaches SGLang
@@ -73,15 +77,7 @@ def validate_lora_args(args):
         "torchtitan",
     ), f"LoRA injection is not implemented for --train-backend {args.train_backend}; use megatron or torchtitan"
     assert args.lora_rank > 0, "LoRA requires a positive --lora-rank, including when loading an adapter"
-    if args.lora_merge_for_rollout:
-        assert args.megatron_to_hf_mode == "raw" and not args.multi_lora, (
-            "--lora-merge-for-rollout merges one native LoRA adapter: it needs --megatron-to-hf-mode raw "
-            "and no multi-LoRA"
-        )
-        assert not args.lora_train_only, "--lora-train-only keeps the engines on the frozen base; pass only one"
-        assert (
-            not args.check_lora_weight_equal
-        ), "--lora-merge-for-rollout syncs no adapter; check the merged weights with --check-weight-update-equal"
+    _validate_lora_merge_for_rollout(args)
     hf_config = load_hf_config(args.hf_checkpoint)
     args.hf_lora_targets = _resolve_lora_targets(args, hf_config)
     args.lora_adapter_targets = list(args.hf_lora_targets)
@@ -180,6 +176,28 @@ def _validate_rollout_only_adapter(args) -> None:
     assert (
         has_export
     ), f"{path} has no PEFT export for the engines to load; write one first with --lora-adapter-convert-save"
+
+
+def _validate_lora_merge_for_rollout(args) -> None:
+    """--lora-merge-for-rollout sends one native Megatron adapter merged into the base on every sync."""
+    if not args.lora_merge_for_rollout:
+        return
+    assert args.train_backend == "megatron", (
+        "--lora-merge-for-rollout merges native Megatron LoRA; it is not implemented for "
+        f"--train-backend {args.train_backend}"
+    )
+    assert args.megatron_to_hf_mode == "raw" and not args.multi_lora, (
+        "--lora-merge-for-rollout merges one native LoRA adapter: it needs --megatron-to-hf-mode raw "
+        "and no multi-LoRA"
+    )
+    assert not args.lora_train_only, "--lora-train-only keeps the engines on the frozen base; pass only one"
+    assert not args.lora_base_cpu_backup, (
+        "--lora-base-cpu-backup keeps a frozen base on the engines, but --lora-merge-for-rollout changes every "
+        "engine weight on each sync; pass only one"
+    )
+    assert (
+        not args.check_lora_weight_equal
+    ), "--lora-merge-for-rollout syncs no adapter; check the merged weights with --check-weight-update-equal"
 
 
 def _default_lora_type(args) -> str:

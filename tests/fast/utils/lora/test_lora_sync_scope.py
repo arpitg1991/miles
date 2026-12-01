@@ -13,6 +13,7 @@ def _args(**overrides):
         lora_base_cpu_backup=False,
         check_weight_update_equal=False,
         lora_train_only=False,
+        lora_merge_for_rollout=False,
     )
     return SimpleNamespace(**(args | overrides))
 
@@ -25,8 +26,10 @@ def _args(**overrides):
         ({"offload_rollout": False}, True, False),
         ({"lora_base_cpu_backup": True, "check_weight_update_equal": True}, True, True),
         ({"lora_base_cpu_backup": True, "lora_train_only": True}, True, True),
+        # every merged sync rewrites the engine weights, adapter included
+        ({"lora_merge_for_rollout": True, "offload_rollout": False}, True, True),
     ],
-    ids=["released-without-backup", "host-backup", "never-released", "weight-checker", "train-only"],
+    ids=["released-without-backup", "host-backup", "never-released", "weight-checker", "train-only", "merged"],
 )
 def test_the_sync_sends_the_base_exactly_when_the_engines_lose_it(overrides, keeps_base, sends_base):
     """The trainer's host backup and the weight sync both read this decision; they must agree."""

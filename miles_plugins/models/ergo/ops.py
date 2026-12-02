@@ -71,9 +71,55 @@ class ErgoExpertOutputNorm(nn.Module):
         self, expert_output: torch.Tensor, tokens_per_expert: list[int], local_expert_indices: list[int]
     ) -> torch.Tensor:
         weights = self.weight.view(self.num_experts, -1)[local_expert_indices]
-        normed = [
-            F.rms_norm(rows.float(), weight.shape, weight, self.eps).to(rows.dtype)
-            for rows, weight in zip(expert_output.split(tokens_per_expert), weights, strict=True)
-        ]
-        # rounded per expert as the rollout engine does, then fp32 so the routed sum and the shared add stay fp32
-        return torch.cat(normed).float()
+        return _ExpertOutputNorm.apply(expert_output, weights, tuple(tokens_per_expert), self.eps)
+
+
+# Rows normalized per step. One expert can take most of a micro-batch's tokens (on long agent trajectories a single
+# expert of a layer is picked by 60-80% of them), so the norm never materializes an expert's rows in fp32 at once.
+_EXPERT_NORM_CHUNK_ROWS = 16384
+
+
+def _expert_norm_chunks(tokens_per_expert: tuple[int, ...]):
+    """(expert, first row, end row) for each chunk, in row order."""
+    start = 0
+    for expert, rows in enumerate(tokens_per_expert):
+        for first in range(start, start + rows, _EXPERT_NORM_CHUNK_ROWS):
+            yield expert, first, min(first + _EXPERT_NORM_CHUNK_ROWS, start + rows)
+        start += rows
+
+
+def _normed_rows(rows: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    # rounded per expert as the rollout engine does, then fp32 so the routed sum and the shared add stay fp32
+    return F.rms_norm(rows.float(), weight.shape, weight, eps).to(rows.dtype).float()
+
+
+class _ExpertOutputNorm(torch.autograd.Function):
+    """The per-expert output norm, a chunk of rows at a time: the same per-row math as normalizing each expert's rows
+    whole, with the fp32 output as the only full-size buffer. Backward recomputes each chunk's norm."""
+
+    @staticmethod
+    def forward(ctx, expert_output, weights, tokens_per_expert, eps):
+        assert sum(tokens_per_expert) == expert_output.shape[0], (tokens_per_expert, expert_output.shape)
+        out = torch.empty(expert_output.shape, dtype=torch.float32, device=expert_output.device)
+        for expert, first, end in _expert_norm_chunks(tokens_per_expert):
+            out[first:end] = _normed_rows(expert_output[first:end], weights[expert], eps)
+        ctx.save_for_backward(expert_output, weights)
+        ctx.tokens_per_expert, ctx.eps = tokens_per_expert, eps
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        expert_output, weights = ctx.saved_tensors
+        grad_rows = torch.empty_like(expert_output) if ctx.needs_input_grad[0] else None
+        grad_weights = torch.zeros_like(weights) if ctx.needs_input_grad[1] else None
+        for expert, first, end in _expert_norm_chunks(ctx.tokens_per_expert):
+            with torch.enable_grad():
+                rows = expert_output[first:end].detach().requires_grad_(grad_rows is not None)
+                weight = weights[expert].detach().requires_grad_(grad_weights is not None)
+                inputs = [t for t in (rows, weight) if t.requires_grad]
+                grads = iter(torch.autograd.grad(_normed_rows(rows, weight, ctx.eps), inputs, grad_out[first:end]))
+            if grad_rows is not None:
+                grad_rows[first:end] = next(grads)
+            if grad_weights is not None:
+                grad_weights[expert] += next(grads)
+        return grad_rows, grad_weights, None, None

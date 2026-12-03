@@ -22,8 +22,23 @@ def snapshot(args: Namespace, directory: Path) -> None:
     src = Path(args.save_debug_event_data)
     assert src.is_dir(), f"--save-debug-event-data names {src}, and a checkpoint cannot copy a log that is not there"
 
-    shutil.copytree(src, directory)
+    _copy_tree_contents(src, directory)
     logger.info("Snapshotted event dir %s -> %s", src, directory)
+
+
+def _copy_tree_contents(src: Path, dst: Path) -> None:
+    """Copy ``src``'s files into a new ``dst``, contents only.
+
+    ``shutil.copytree`` copies each file with ``copy2`` and then each directory's stat, and a checkpoint on an S3-backed
+    mount refuses those metadata writes (``OSError`` 524, ENOTSUPP); the event logs need only their bytes.
+    """
+    dst.mkdir(parents=True)
+    for path in sorted(src.rglob("*")):
+        target = dst / path.relative_to(src)
+        if path.is_dir():
+            target.mkdir()
+        else:
+            shutil.copyfile(path, target)
 
 
 def restore(args: Namespace) -> None:
@@ -39,7 +54,7 @@ def restore(args: Namespace) -> None:
     if src is None:
         return
 
-    shutil.copytree(src, dst)
+    _copy_tree_contents(src, dst)
     logger.info("Restored event dir %s <- %s", dst, src)
 
 

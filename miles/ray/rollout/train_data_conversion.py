@@ -192,7 +192,9 @@ def convert_samples_to_train_data(
 
     if samples[0].rollout_routed_experts is not None:
         train_data["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
-    elif args.use_rollout_routing_replay and not has_store_plan:
+    # AGIMiles patch: R3 routing by reference (AGIMiles PR #179): with the loader set, the routing rides as a
+    # reference in each sample's train_metadata, and the train rank reads it.
+    elif args.use_rollout_routing_replay and not has_store_plan and args.rollout_routing_lazy_loader_path is None:
         raise ValueError(
             "--use-rollout-routing-replay is set but the rollout samples carry no "
             "rollout_routed_experts: the engine response meta_info lacked 'routed_experts'."
@@ -539,6 +541,9 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "loss_weights",
             "advantages",
             "target_tokens",
+            # AGIMiles patch: R3 routing by reference (AGIMiles PR #179): with the loader set, each sample's
+            # train_metadata (which holds its routing reference) goes to its DP shard. Without it the keys stay.
+            *(["metadata"] if "metadata" in data and args.rollout_routing_lazy_loader_path is not None else []),
         ]:
             if key not in data:
                 continue

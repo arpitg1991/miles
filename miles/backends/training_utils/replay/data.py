@@ -137,10 +137,34 @@ def attach_replay_data(
         local_ranges = layout.local_ranges([t.size(0) for t in tokens])
         if from_store:
             rows = _read_local_rows(manager.read_slot, samples, local_ranges, blocks=blocks)
-        else:
+        # AGIMiles patch: R3 routing by reference (AGIMiles PR #179): tensors take their rows as before; a routing
+        # reference (a sample that is not a tensor) reads only the local rows that `pack` keeps on this rank (its
+        # sequence-parallel slice). A train-data dump keeps every local row, as the tensor path does.
+        elif all(isinstance(s, torch.Tensor) for s in samples):
             rows = [
                 [r[:, start:end] for start, end in blocks]
                 for r in (take_ranges(s, ranges, pad_func) for s, ranges in zip(samples, local_ranges, strict=True))
+            ]
+        else:
+            sp_slices = args.train_backend == "megatron" and args.backend.sequence_parallel and manager.if_sp_region
+            sp_split = (tp_rank, tp_size) if sp_slices and not keep_column else None
+            kept = _kept_local_rows(
+                [sum(end - start for start, end in ranges) for ranges in local_ranges],
+                qkv_format=qkv_format,
+                per_pack=layout.per_pack,
+                pad_size=pad_size,
+                sp_split=sp_split,
+            )
+            rows = [
+                [r[:, start:end] for start, end in blocks]
+                for r in (
+                    (
+                        take_ranges(s, ranges, pad_func)
+                        if isinstance(s, torch.Tensor)
+                        else _take_reference_rows(s, ranges, keep)
+                    )
+                    for s, ranges, keep in zip(samples, local_ranges, kept, strict=True)
+                )
             ]
         if keep_column:
             # A copy: store rows are views of a slot the next micro batch overwrites.
@@ -191,6 +215,55 @@ def attach_replay_data(
             del rollout_data[data_key]
 
     manager.attach(fill, len(order), finish)
+
+
+# AGIMiles patch: R3 routing by reference (AGIMiles PR #179): the two helpers of the reference path of `fill`.
+def _kept_local_rows(
+    counts: Sequence[int],
+    *,
+    qkv_format: str,
+    per_pack: bool,
+    pad_size: int | None,
+    sp_split: tuple[int, int] | None,
+) -> list[tuple[int, int]]:
+    """Per sample of a micro batch, the range of its `counts[i]` local rows that `pack` keeps.
+
+    With `sp_split` = (tp_rank, tp_size), `pack` keeps this TP rank's part of the packed thd micro batch (the
+    samples' local rows, then -1 rows up to a multiple of `pad_size` unless `per_pack`); otherwise every row.
+    """
+    if sp_split is None or qkv_format == "bshd":
+        return [(0, count) for count in counts]
+    tp_rank, tp_size = sp_split
+    total = sum(counts)
+    seqlen = total if per_pack else total + (pad_size - total % pad_size) % pad_size
+    lo, hi = seqlen // tp_size * tp_rank, seqlen // tp_size * (tp_rank + 1)
+    kept, offset = [], 0
+    for count in counts:
+        kept.append((min(max(lo - offset, 0), count), min(max(hi - offset, 0), count)))
+        offset += count
+    return kept
+
+
+def _take_reference_rows(reference, ranges: Sequence[tuple[int, int]], kept: tuple[int, int]) -> torch.Tensor:
+    """`take_ranges(reference, ranges, -1)` for a row-sliceable routing reference, reading only the local rows `kept`.
+
+    The other local rows stay -1, and `pack` slices them away. The rows are widened to int32 (the dtype of the
+    inline column), as torch gather and scatter take no int16 index.
+    """
+    num_rows, *row_shape = reference.shape
+    count = sum(end - start for start, end in ranges)
+    out = torch.full((count, *row_shape), -1, dtype=torch.promote_types(reference.dtype, torch.int32))
+    keep_start, keep_end = kept
+    pos = 0  # the local row where the current range starts
+    for start, end in ranges:
+        lo, hi = max(pos, keep_start), min(pos + end - start, keep_end)
+        # Local rows past the reference's last row are padding.
+        real = min(hi, pos + num_rows - start) - lo
+        if real > 0:
+            src = start + lo - pos
+            out[lo : lo + real] = reference[src : src + real]
+        pos += end - start
+    return out
 
 
 def _read_local_rows(

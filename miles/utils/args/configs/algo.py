@@ -263,6 +263,20 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = False
+    # AGIMiles patch: R3 routing by reference (AGIMiles PR #179): each train rank reads its own routing rows.
+    rollout_routing_lazy_loader_path: A[
+        str | None,
+        Arg(
+            help=(
+                "R3 routing by reference: a function `(args, rollout_data) -> list | None` that gives each "
+                "sample of a train shard a row-sliceable routing object (shape, dtype, [a:b]) that the replay "
+                "fill reads on the train rank, in place of the arrays that the rollout side would decode and "
+                "ship through the object store. The rollout side then leaves `rollout_routed_experts` None and "
+                "puts the reference in the sample's train_metadata. Arena: "
+                "amzn_agi_miles.arena.nats_arena.routing_replay.lazy_routing_from_metadata."
+            ),
+        ),
+    ] = None
     use_indexer_replay: A[
         bool,
         Arg(help="Replay indexer topk decisions for layers with indexers."),

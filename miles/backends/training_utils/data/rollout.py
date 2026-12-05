@@ -27,6 +27,7 @@ from miles.utils.audit_utils.witness.allocator import WitnessInfo
 from miles.utils.data import get_minimum_num_micro_batch_size, padded_token_count, process_rollout_data
 from miles.utils.dp_schedule import TrainParallelConfig
 from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
+from miles.utils.function_registry import load_function  # AGIMiles patch: R3 routing by reference (AGIMiles PR #179)
 from miles.utils.object_store import ObjectStoreGetResult
 from miles.utils.output_store.plan import is_segments_column
 from miles.utils.ray_utils import Box
@@ -175,6 +176,18 @@ def prepare_rollout_data(
     for key in ("rollout_routed_experts", "rollout_indexer_topk"):
         if key in rollout_data and not is_segments_column(rollout_data[key]):
             rollout_data[key] = [torch.from_numpy(r) for r in rollout_data[key]]
+    # AGIMiles patch: R3 routing by reference (AGIMiles PR #179): the loader gives each sample a row-sliceable
+    # reference, and attach_replay_data reads on this rank only the rows that this rank replays. The references
+    # ride in the shard's metadata, which a shard carries only under the loader (_package_shards).
+    if (
+        "rollout_routed_experts" not in rollout_data
+        and "metadata" in rollout_data
+        and args.use_rollout_routing_replay
+        and (loader_path := args.rollout_routing_lazy_loader_path) is not None
+    ):
+        lazy = load_function(loader_path)(args, rollout_data)
+        if lazy is not None:
+            rollout_data["rollout_routed_experts"] = lazy
     return rollout_data
 
 
